@@ -50,6 +50,9 @@ log() {
     printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "$LOG_FILE"
 }
 
+# Shared TERM→KILL escalation (force_quit), same file the watchdog sources.
+source "$(cd "$(dirname "$0")" && pwd)/heal-lib.sh"
+
 sub="${1:-none}"
 
 # --- acquire global lock (mkdir is atomic on macOS; no flock available) ---
@@ -132,6 +135,10 @@ classify_failure() {
 main_pid() { pgrep -f "^$APP_BIN" 2>/dev/null | head -1; }
 
 # Quit + relaunch the app. Skipped if we healed very recently.
+# Returns 0 ONLY on a verified successful heal: a new PID, different from the
+# old one, and not carrying --just-updated (a deaf relaunch is not a heal).
+# Returns 1 on cooldown or INEFFECTIVE. The caller needs the real answer:
+# the post-retry unlock_required branch is only sound on a heal that worked.
 heal_bridge() {
     local now age flag="absent" pid newpid attempt
     if [ -f "$HEAL_MARKER" ]; then
@@ -139,7 +146,7 @@ heal_bridge() {
         age=$(( now - $(stat -f %m "$HEAL_MARKER" 2>/dev/null || echo 0) ))
         if [ "$age" -lt "$HEAL_COOLDOWN" ]; then
             log "heal skipped (last heal ${age}s ago < cooldown ${HEAL_COOLDOWN}s); subcommand=${sub}"
-            return 0
+            return 1
         fi
     fi
     pgrep -fl "$APP_BIN" 2>/dev/null | grep -q -- '--just-updated' && flag="present"
@@ -149,34 +156,30 @@ heal_bridge() {
     if [ -n "$pid" ]; then
         # An Apple Event quit is the polite route, but it silently does nothing
         # when op-safe runs from a non-GUI context (measured 2026-09-22 over
-        # ssh: the PID survived every osascript quit). Fall back to SIGTERM,
-        # which the same user can always send, and verify instead of assuming.
+        # ssh: the PID survived every osascript quit). Give it a bounded
+        # window, then escalate TERM→KILL (force_quit): a deaf post-update app
+        # can even trap SIGTERM (INFRA-1581), so assuming TERM works is wrong.
         osascript -e "tell application \"$APP_NAME\" to quit" >/dev/null 2>&1 || true
         for attempt in 1 2 3 4 5 6 7 8 9 10; do
             kill -0 "$pid" 2>/dev/null || break
             sleep 1
         done
-        if kill -0 "$pid" 2>/dev/null; then
-            log "osascript quit did not take; sending SIGTERM to pid ${pid}; subcommand=${sub}"
-            kill -TERM "$pid" 2>/dev/null || true
-            for attempt in 1 2 3 4 5; do
-                kill -0 "$pid" 2>/dev/null || break
-                sleep 1
-            done
-        fi
+        force_quit "$pid"
     fi
 
     open -a "$APP_NAME" >/dev/null 2>&1 || true
     sleep 20
     : > "$HEAL_MARKER" 2>/dev/null || true
     newpid="$(main_pid)"
-    if [ -n "$newpid" ] && [ "$newpid" != "$pid" ]; then
+    if [ -n "$newpid" ] && [ "$newpid" != "$pid" ] \
+       && ! pgrep -fl "$APP_BIN" 2>/dev/null | grep "^$newpid " | grep -q -- '--just-updated'; then
         log "heal complete, relaunched $APP_NAME (pid ${pid:-none} -> ${newpid}); subcommand=${sub}"
-    else
-        # If the PID did not change the app was never restarted: say so loudly,
-        # because a heal that does not heal is worse than none.
-        log "heal INEFFECTIVE: $APP_NAME pid unchanged (${pid:-none}); subcommand=${sub}"
+        return 0
     fi
+    # The app was never restarted, or came back with the deaf flag: say so
+    # loudly, because a heal that does not heal is worse than none.
+    log "heal INEFFECTIVE: $APP_NAME not confirmed alive and clean (pid ${pid:-none} -> ${newpid:-none}); subcommand=${sub}"
+    return 1
 }
 
 run_op "$@"
@@ -197,10 +200,25 @@ if [ "$pattern" != bridge_error ] && [ "$pattern" != timeout ]; then
 fi
 
 heal_bridge
+heal_rc=$?
 run_op "$@"
 ec=$?
 after="$(classify_failure "$LAST_ERR" "$ec")"
 [ "$ec" -eq 0 ] && after=ok
 log "retry result subcommand=${sub} exit=${ec} pattern_after=${after}"
+
+# The heal really restarted the app (fresh PID, no --just-updated) and op
+# STILL cannot get authorization: the app is healthy and the failure is the
+# Mac itself waiting for a physical unlock. No further heal or retry helps -
+# this is a case for a person. exit 77 (EX_NOPERM), free of the existing
+# codes (0, op's own, 75 lock, 124 op timeout); see README's exit-code table.
+if [ "$heal_rc" -eq 0 ] && [ "$ec" -ne 0 ]; then
+    case "$LAST_ERR" in
+        *"authorization timeout"*|*"authorization prompt dismissed"*)
+            log "op still failing after a verified heal; subcommand=${sub} pattern=unlock_required"
+            exit 77
+            ;;
+    esac
+fi
 
 exit "$ec"

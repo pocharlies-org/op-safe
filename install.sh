@@ -51,8 +51,11 @@ echo "==> Installing scripts into $PREFIX"
 mkdir -p "$PREFIX" "$LOG_DIR"
 install -m 0755 "$REPO_DIR/bin/op-safe" "$PREFIX/op-safe"
 install -m 0755 "$REPO_DIR/bin/1password-bridge-heal.sh" "$PREFIX/1password-bridge-heal.sh"
+# Shared TERM→KILL escalation: both scripts above source it next to themselves.
+install -m 0755 "$REPO_DIR/bin/heal-lib.sh" "$PREFIX/heal-lib.sh"
 echo "    -> $PREFIX/op-safe"
 echo "    -> $PREFIX/1password-bridge-heal.sh"
+echo "    -> $PREFIX/heal-lib.sh"
 
 echo "==> Rendering LaunchAgent plist for user '$USERNAME' (prefix: $PREFIX)"
 mkdir -p "$LAUNCH_AGENTS_DIR"
