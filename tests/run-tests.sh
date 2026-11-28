@@ -54,10 +54,18 @@ echo \$! > "$T/deaf.pid"
 EOF
 chmod +x "$T/relaunch-deaf.sh"
 
-launch_deaf() {
-    "$T/deafapp" -c 'trap "" TERM; while :; do sleep 1; done' --silent --just-updated --should-restart >/dev/null 2>&1 &
-    echo $! > "$T/deaf.pid"
-}
+# Same double-fork trick as relaunch.sh: launching through a script that
+# exits immediately reparents the deaf app to launchd, so when the heal
+# kills it, launchd reaps it. Launched as a child of this harness it would
+# linger as a zombie that pgrep still sees (lower pid, so head -1 picks it)
+# and heal_bridge would read a false INEFFECTIVE.
+cat > "$T/launch-deaf.sh" <<EOF
+#!/bin/bash
+nohup "$T/deafapp" -c 'trap "" TERM; while :; do sleep 1; done' --silent --just-updated --should-restart >/dev/null 2>&1 &
+echo \$! > "$T/deaf.pid"
+EOF
+chmod +x "$T/launch-deaf.sh"
+launch_deaf() { "$T/launch-deaf.sh"; }
 
 printf '#!/bin/bash\necho "osascript $*" >> "$HEALED"\n' > "$T/bin/osascript"
 cat > "$T/bin/open" <<EOF
@@ -168,14 +176,19 @@ env HOME="$T/home" TMPDIR="$DEAF" HEALED="$DEAF/healed" \
     bash "$T/op-safe" vault list >/dev/null 2>&1
 RC=$?
 CASELOG="$(tail -n +"$((c1_before + 1))" "$LOG")"
-NEW_PID="$(cat "$T/deaf.pid")"
 HEALS=0; [ -f "$DEAF/healed" ] && HEALS="$(wc -l < "$DEAF/healed" | tr -d ' ')"
+# Assert on the LOG line (what the spec fixes), not on deaf.pid: extract X and
+# Y from `heal complete ... pid X -> Y` and prove Y is the live process.
+HEALLINE="$(printf '%s\n' "$CASELOG" | grep -m1 'heal complete, relaunched')"
+X="$(printf '%s' "$HEALLINE" | sed -E 's/.*pid ([0-9]+) -> ([0-9]+).*/\1/')"
+Y="$(printf '%s' "$HEALLINE" | sed -E 's/.*pid ([0-9]+) -> ([0-9]+).*/\2/')"
 check "C1 exit code (retry after the heal succeeds)" "$RC" 0
 check "C1 escalation to SIGKILL logged" "$(logged 'escalating to SIGKILL')" 1
-check "C1 heal complete logged as pid X -> Y with Y != X" \
-      "$(printf '%s\n' "$CASELOG" | grep -c "heal complete, relaunched .* pid ${DEAF_PID} -> ${NEW_PID}")" 1
-check "C1 new pid differs from old" "$([ "$NEW_PID" != "$DEAF_PID" ] && echo changed || echo same)" "changed"
+check "C1 heal complete logged as pid X -> Y" "$(printf '%s' "$HEALLINE" | grep -c 'pid [0-9][0-9]* -> [0-9][0-9]*')" 1
+check "C1 logged X is the deaf pid" "$X" "$DEAF_PID"
+check "C1 logged Y differs from X" "$([ -n "$Y" ] && [ "$Y" != "$X" ] && echo differs || echo same)" "differs"
 check "C1 old deaf pid fails kill -0" "$(kill -0 "$DEAF_PID" 2>/dev/null && echo alive || echo dead)" "dead"
+check "C1 logged new pid Y is the live app" "$(kill -0 "$Y" 2>/dev/null && echo alive || echo dead)" "alive"
 check "C1 one heal (osascript + open)" "$HEALS" 2
 pkill -9 -f "$T/deafapp" 2>/dev/null
 
