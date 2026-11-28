@@ -96,9 +96,14 @@ A drop-in replacement for `op` that:
 - **Verifies the restart instead of assuming it.** The Apple Event quit
   (`osascript`) silently does nothing when the wrapper runs from a non-GUI
   context such as SSH — measured: the PID survived every `osascript quit`. The
-  wrapper falls back to `SIGTERM` (same user, always allowed) and logs
-  `heal complete, relaunched 1Password (pid X -> Y)`; if the PID did not change
-  it logs `heal INEFFECTIVE` rather than pretending.
+  wrapper then escalates through the shared `force_quit` in `bin/heal-lib.sh`
+  (SIGTERM + up to 5×1 s with `kill -0`; if the process is still alive — a deaf
+  post-update app can even trap SIGTERM — it logs the escalation and sends
+  SIGKILL, bounded the same way). Both heal routes (`op-safe` and the
+  watchdog) source the same file, so the escalation exists exactly once.
+  A heal reports success only on a *verified* restart: a new PID, different
+  from the old one, not carrying `--just-updated`; otherwise it logs
+  `heal INEFFECTIVE` rather than pretending.
 - **Does not retry what a restart cannot fix.** `authorization prompt dismissed`
   is labelled `prompt_pending` and returned as-is: it needs a human at the Mac,
   and retrying only queues another prompt. Ordinary `op` errors (bad item name,
@@ -109,7 +114,18 @@ A drop-in replacement for `op` that:
 
 Environment: `OP_SAFE_OP_TIMEOUT` (120s), `OP_SAFE_HEAL_COOLDOWN` (120s),
 `OP_SAFE_APP_BIN` / `OP_SAFE_APP_NAME` (the app to heal; override them to test
-the heal against a stub instead of the real 1Password).
+the heal against a stub instead of the real 1Password), `OP_SAFE_LOG_FILE`
+(where to log; the watchdog accepts the same three seams).
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | `op` succeeded (its stdout passed straight through) |
+| `op`'s own code (typically `1`) | ordinary `op` error (bad item name, no permission, …) or a `bridge_error`/`prompt_pending` that a heal could not verify — passed through unchanged |
+| `75` | timed out (120 s) waiting for the global `op-safe` lock |
+| `124` | `op` exceeded `OP_SAFE_OP_TIMEOUT` — the deaf-app signature; triggers a heal |
+| `77` | `unlock_required` (EX_NOPERM): the heal **verified** a clean restart (new PID, no `--just-updated`) and `op` still fails with `authorization timeout` / `authorization prompt dismissed` — the Mac itself needs a physical unlock. Logged as `pattern=unlock_required`; no further heal, no further retry. A person, not a loop, resolves this |
 
 ### `bin/1password-bridge-heal.sh` + LaunchAgent — event-driven watchdog
 
@@ -121,7 +137,12 @@ moment the update lands:
   when an auto-update installs.
 - **Event-driven, not polling** — there is deliberately no `StartInterval`.
 - Waits 30 seconds for the update to settle, checks for `--just-updated`,
-  and quits + relaunches the app if it's still present.
+  and quits + relaunches the app if it's still present, escalating
+  TERM→KILL through the same shared `force_quit` as `op-safe` (a deaf app
+  can trap SIGTERM, so `osascript` + wait alone is not enough).
+- Honors the same seams as `op-safe` — `OP_SAFE_APP_BIN`, `OP_SAFE_APP_NAME`,
+  `OP_SAFE_LOG_FILE` (same defaults) — so the watchdog itself is testable
+  against a stub app; `tests/run-tests.sh` does exactly that.
 
 ## Installation
 

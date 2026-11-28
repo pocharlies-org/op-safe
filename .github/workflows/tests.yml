@@ -1,0 +1,22 @@
+# Tests de op-safe (INFRA-1637 / INFRA-1640).
+#
+# `tests/run-tests.sh` es macOS-only (usa `stat -f`, `pgrep -f` y el stub de
+# `open`/`osascript` reproduce el comportamiento real del puente), así que el
+# job corre en macos-latest. Nada toca la app real: todo se stubbea por PATH.
+#
+# La reseña automática vive en pr-review.yml (reutilizable de la org): este
+# workflow SOLO ejecuta la suite.
+name: tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  tests:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: run test suite
+        run: bash tests/run-tests.sh

@@ -5,7 +5,9 @@
 #
 # Nothing here touches the real 1Password: `op`, `osascript` and `open` are
 # stubbed on PATH, and the "app" the heal kills and relaunches is a symlink to
-# /usr/bin/yes pointed at by OP_SAFE_APP_BIN.
+# /usr/bin/yes pointed at by OP_SAFE_APP_BIN. The DEAF app (C1/C1b) is a
+# symlink to /bin/bash started with `trap "" TERM`, so only the kill -9
+# escalation (bin/heal-lib.sh force_quit) can stop it.
 #
 # Two macOS facts that shaped this harness, both measured 2026-09-22:
 #   - a *copy* of a system binary is killed on exec by SIP ("Killed: 9"), and a
@@ -22,25 +24,46 @@ TARGET="${1:-$HERE/../bin/op-safe}"
 [ -f "$TARGET" ] || { echo "op-safe not found: $TARGET" >&2; exit 2; }
 
 T="$(mktemp -d)"
-cleanup() { pkill -9 -f "$T/fakeapp" 2>/dev/null; rm -rf "$T"; }
+cleanup() { pkill -9 -f "$T/fakeapp" 2>/dev/null; pkill -9 -f "$T/deafapp" 2>/dev/null; rm -rf "$T"; }
 trap cleanup EXIT
 mkdir -p "$T/bin" "$T/home/.claude/logs"
 cp "$TARGET" "$T/op-safe"
+# op-safe and the watchdog source heal-lib.sh by dirname: it must sit next to
+# the copies in the harness, not in the repo.
+cp "$(dirname "$TARGET")/heal-lib.sh" "$T/heal-lib.sh"
+cp "$HERE/../bin/1password-bridge-heal.sh" "$T/watchdog.sh"
 LOG="$T/home/.claude/logs/op-safe.log"; : > "$LOG"
 ln -s /usr/bin/yes "$T/fakeapp"
+ln -s /bin/bash "$T/deafapp"
 
+# RELAUNCH_ARGS (empty -> default) lets a case relaunch a CLEAN app, without
+# --just-updated: the precondition for a heal that reports success.
 cat > "$T/relaunch.sh" <<EOF
 #!/bin/bash
-nohup "$T/fakeapp" --silent --just-updated --should-restart >/dev/null 2>&1 &
+nohup "$T/fakeapp" \${RELAUNCH_ARGS:---silent --just-updated --should-restart} >/dev/null 2>&1 &
 echo \$! > "$T/fake.pid"
 EOF
 chmod +x "$T/relaunch.sh"
+
+# Relaunches the DEAF app path (matches an OP_SAFE_APP_BIN of deafapp) with a
+# new pid and no --just-updated. The deaf trap is in the initial launch only.
+cat > "$T/relaunch-deaf.sh" <<EOF
+#!/bin/bash
+nohup "$T/deafapp" -c 'while :; do sleep 1; done' --silent --should-restart >/dev/null 2>&1 &
+echo \$! > "$T/deaf.pid"
+EOF
+chmod +x "$T/relaunch-deaf.sh"
+
+launch_deaf() {
+    "$T/deafapp" -c 'trap "" TERM; while :; do sleep 1; done' --silent --just-updated --should-restart >/dev/null 2>&1 &
+    echo $! > "$T/deaf.pid"
+}
 
 printf '#!/bin/bash\necho "osascript $*" >> "$HEALED"\n' > "$T/bin/osascript"
 cat > "$T/bin/open" <<EOF
 #!/bin/bash
 echo "open \$*" >> "\$HEALED"
-[ "\${OPEN_RELAUNCH:-yes}" = yes ] && "$T/relaunch.sh"
+[ "\${OPEN_RELAUNCH:-yes}" = yes ] && "\${RELAUNCH_SCRIPT:-$T/relaunch.sh}"
 EOF
 chmod +x "$T/bin/osascript" "$T/bin/open"
 
@@ -78,6 +101,7 @@ run() {
   OUT="$(env HOME="$T/home" TMPDIR="$CASE" HEALED="$CASE/healed" \
               OPEN_RELAUNCH="$4" OP_SAFE_APP_BIN="$T/fakeapp" \
               OP_SAFE_OP_TIMEOUT="$3" OP_SAFE_HEAL_COOLDOWN="${COOLDOWN:-120}" \
+              RELAUNCH_ARGS="${RELAUNCH_ARGS:-}" RELAUNCH_SCRIPT="${RELAUNCH_SCRIPT:-$T/relaunch.sh}" \
               PATH="$T/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
               bash "$T/op-safe" vault list 2>/dev/null)"
   RC=$?
@@ -85,6 +109,7 @@ run() {
   NEW_PID="$(cat "$T/fake.pid")"
   CASELOG="$(tail -n +"$((before + 1))" "$LOG")"
   pkill -9 -f "$T/fakeapp" 2>/dev/null
+  pkill -9 -f "$T/deafapp" 2>/dev/null
 }
 logged() { printf '%s\n' "$CASELOG" | grep -c "$1"; }
 
@@ -103,7 +128,7 @@ check "exit code" "$RC" 0
 check "one heal (osascript + open)" "$HEALS" 2
 check "retry succeeded" "$(logged 'pattern_after=ok')" 1
 check "heal found the app pid" "$(logged 'pid=[0-9]')" 1
-check "osascript quit detected as ineffective" "$(logged 'osascript quit did not take')" 1
+check "osascript quit detected as ineffective (SIGTERM sent by force_quit)" "$(logged 'sending SIGTERM to pid')" 1
 check "app really restarted (new pid)" "$([ "$APP_PID" != "$NEW_PID" ] && echo changed || echo same)" "changed"
 check "value still passed through" "$OUT" "STUB-STDOUT-CALL-2"
 
@@ -131,6 +156,60 @@ check "exit code" "$RC" 0
 check "ineffective heal logged" "$(logged 'heal INEFFECTIVE')" 1
 check "app pid did not change" "$([ "$APP_PID" = "$NEW_PID" ] && echo same || echo changed)" "same"
 
+echo "C1 deaf app (traps SIGTERM): heal escalates to kill -9 and relaunches with a new pid"
+DEAF="$T/case-c1"; mkdir -p "$DEAF"
+mk_op fail_once; : > "$T/calls"
+launch_deaf; DEAF_PID="$(cat "$T/deaf.pid")"
+c1_before=$(wc -l < "$LOG" | tr -d ' ')
+env HOME="$T/home" TMPDIR="$DEAF" HEALED="$DEAF/healed" \
+    OP_SAFE_APP_BIN="$T/deafapp" OP_SAFE_OP_TIMEOUT=120 OP_SAFE_HEAL_COOLDOWN=120 \
+    RELAUNCH_SCRIPT="$T/relaunch-deaf.sh" \
+    PATH="$T/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+    bash "$T/op-safe" vault list >/dev/null 2>&1
+RC=$?
+CASELOG="$(tail -n +"$((c1_before + 1))" "$LOG")"
+NEW_PID="$(cat "$T/deaf.pid")"
+HEALS=0; [ -f "$DEAF/healed" ] && HEALS="$(wc -l < "$DEAF/healed" | tr -d ' ')"
+check "C1 exit code (retry after the heal succeeds)" "$RC" 0
+check "C1 escalation to SIGKILL logged" "$(logged 'escalating to SIGKILL')" 1
+check "C1 heal complete logged as pid X -> Y with Y != X" \
+      "$(printf '%s\n' "$CASELOG" | grep -c "heal complete, relaunched .* pid ${DEAF_PID} -> ${NEW_PID}")" 1
+check "C1 new pid differs from old" "$([ "$NEW_PID" != "$DEAF_PID" ] && echo changed || echo same)" "changed"
+check "C1 old deaf pid fails kill -0" "$(kill -0 "$DEAF_PID" 2>/dev/null && echo alive || echo dead)" "dead"
+check "C1 one heal (osascript + open)" "$HEALS" 2
+pkill -9 -f "$T/deafapp" 2>/dev/null
+
+echo "C1b watchdog (real bin/1password-bridge-heal.sh via env seams): same TERM->KILL escalation"
+WD="$T/case-c1b"; mkdir -p "$WD"
+launch_deaf; DEAF_PID="$(cat "$T/deaf.pid")"
+c1b_before=$(wc -l < "$LOG" | tr -d ' ')
+env HOME="$T/home" OP_SAFE_LOG_FILE="$LOG" \
+    OP_SAFE_APP_BIN="$T/deafapp" OP_SAFE_APP_NAME="DeafApp" \
+    HEALED="$WD/healed" RELAUNCH_SCRIPT="$T/relaunch-deaf.sh" \
+    PATH="$T/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+    bash "$T/watchdog.sh" >/dev/null 2>&1
+RC=$?
+CASELOG="$(tail -n +"$((c1b_before + 1))" "$LOG")"
+HEALS=0; [ -f "$WD/healed" ] && HEALS="$(wc -l < "$WD/healed" | tr -d ' ')"
+check "C1b watchdog exit code" "$RC" 0
+check "C1b deaf flag detected" "$(logged 'watchdog: --just-updated flag detected')" 1
+check "C1b escalation to SIGKILL logged" "$(logged 'escalating to SIGKILL')" 1
+check "C1b old deaf pid fails kill -0" "$(kill -0 "$DEAF_PID" 2>/dev/null && echo alive || echo dead)" "dead"
+check "C1b watchdog relaunched (log)" "$(logged 'watchdog: heal complete')" 1
+check "C1b one heal (osascript + open)" "$HEALS" 2
+pkill -9 -f "$T/deafapp" 2>/dev/null
+
+echo "C2 unlock_required: verified heal + op still 'authorization timeout' -> exit 77, no further heal"
+# The stub open relaunches a CLEAN app (no --just-updated): heal_bridge must
+# report success (return 0), which is the precondition for the 77 branch.
+RELAUNCH_ARGS="--silent --should-restart" run unlock fail_always 120 yes
+RELAUNCH_ARGS=""
+check "C2 exit code 77 (unlock_required)" "$RC" 77
+check "C2 77 differs from bridge_error passthrough (op's own code)" "$([ "$RC" -ne 1 ] && echo differs || echo same)" "differs"
+check "C2 logged pattern=unlock_required" "$(logged 'pattern=unlock_required')" 1
+check "C2 exactly one heal (osascript + open)" "$HEALS" 2
+check "C2 no second heal after the exit" "$(logged 'healing 1Password bridge')" 1
+
 echo "cooldown: a burst of failures heals once, not once per call"
 COOLDOWN=120
 mk_op fail_always; : > "$T/calls"
@@ -140,10 +219,12 @@ for _ in 1 2 3; do
   env HOME="$T/home" TMPDIR="$BURST" HEALED="$BURST/healed" OP_SAFE_APP_BIN="$T/fakeapp" \
       OP_SAFE_OP_TIMEOUT=120 OP_SAFE_HEAL_COOLDOWN=120 \
       PATH="$T/bin:/usr/bin:/bin:/usr/sbin:/sbin" bash "$T/op-safe" vault list >/dev/null 2>&1
+  BURST_RC=$?
 done
 BURSTLOG="$(tail -n +"$((burst_before + 1))" "$LOG")"
 check "3 failing calls -> 1 heal" "$(printf '%s\n' "$BURSTLOG" | grep -c 'healing 1Password bridge')" 1
 check "2 heals skipped by cooldown" "$(printf '%s\n' "$BURSTLOG" | grep -c 'heal skipped')" 2
+check "same op failure with an unverified heal keeps op's code 1, not 77" "$BURST_RC" 1
 
 echo
 [ "$fails" -eq 0 ] && echo "ALL PASS" || echo "$fails check(s) FAILED"
